@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -23,14 +23,18 @@ jobs:
         run: |
           shopt -s nullglob nocaseglob
           zips=( *.zip )
+
           if [ "${#zips[@]}" -ne 1 ]; then
-            echo 'Upload exactly one source ZIP.'
+            echo "Upload exactly one source ZIP."
             exit 1
           fi
+
           unzip -t "${zips[0]}"
           mkdir -p "$RUNNER_TEMP/extracted"
           unzip -oq "${zips[0]}" -d "$RUNNER_TEMP/extracted"
+
           PROJECT_FILE=$(find "$RUNNER_TEMP/extracted" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+
           test -n "$PROJECT_FILE"
           echo "directory=$(dirname "$PROJECT_FILE")" >> "$GITHUB_OUTPUT"
 
@@ -51,18 +55,47 @@ jobs:
       - name: Verify Android SDK
         run: sdkmanager --version
 
-      - name: Setup Gradle
+      - name: Setup Gradle with Cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-disabled: false
+          cache-read-only: false
 
       - name: Build PC Control Pro APK
         working-directory: ${{ steps.project.outputs.directory }}
-        run: gradle --no-daemon :app:assembleDebug --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+
+          for attempt in 1 2 3 4 5; do
+            echo "Build attempt $attempt of 5"
+
+            if gradle --no-daemon :app:assembleDebug --stacktrace 2>&1 | tee build.log; then
+              echo "APK built successfully!"
+              exit 0
+            fi
+
+            if ! grep -Eqi '429|Too Many Requests|timed out|Connection reset|503|502' build.log; then
+              echo "Non-network build error detected."
+              exit 1
+            fi
+
+            if [ "$attempt" -lt 5 ]; then
+              DELAY=$((attempt * 60))
+              echo "Temporary network error. Retrying in $DELAY seconds..."
+              sleep "$DELAY"
+            fi
+          done
+
+          echo "Build failed after 5 attempts."
+          exit 1
 
       - name: Prepare APK
         working-directory: ${{ steps.project.outputs.directory }}
-        run: cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PC-Control-Pro.apk"
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PC-Control-Pro.apk"
+          ls -lh "$GITHUB_WORKSPACE/PC-Control-Pro.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
